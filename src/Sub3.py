@@ -348,6 +348,33 @@ def load_cn_to_cc():
         print(f"[error] 😭 Failed to parse CN_TO_CC secret: {e}")
         return {}
 
+def load_en_to_cc():
+    secret_data = os.environ.get("EN_TO_CC", "{}")
+    try:
+        return json.loads(secret_data)
+    except Exception as e:
+        print(f"[error] 😭 Failed to parse EN_TO_CC secret: {e}")
+        return {}
+
+def match_country(name, EN_TO_CC):
+    for country, code in sorted(
+        EN_TO_CC.items(),
+        key=lambda item: len(item[0]),
+        reverse=True
+    ):
+        if not country or not code:
+            continue
+
+        pattern = rf'(?<![A-Za-z]){re.escape(country)}(?![A-Za-z])'
+
+        if re.search(pattern, name, flags=re.IGNORECASE):
+            cc = str(code).upper()
+
+            if re.fullmatch(r'[A-Z]{2}', cc):
+                return cc, country_to_flag(cc)
+
+    return None, None
+
 def build_name(flag, cc, index, ipv6_tag=False):
     suffix = " [ipv6]" if ipv6_tag else ""
     return f"{flag} {cc}-{index}{suffix} | Sub3"
@@ -1474,7 +1501,7 @@ geoip_primary_fail = 0   # counts nodes where GeoIP mode failed but fallback suc
 name_primary_fail = 0    # counts nodes where name-based mode failed but fallback succeeded
 
 # ---------------- Rename node ----------------
-def rename_node(p, country_counter, CN_TO_CC):
+def rename_node(p, country_counter, CN_TO_CC, EN_TO_CC):
     global geoip_primary_fail, name_primary_fail
     """
     Assign a standardized name to the node without changing any other fields.
@@ -1540,7 +1567,11 @@ def rename_node(p, country_counter, CN_TO_CC):
                     flag = country_to_flag(cc)
                     break
 
-        # 4️⃣ Two-letter ISO code (context-aware, unit-safe)
+        # 4️⃣ English country name mapping
+        if not cc:
+            cc, flag = match_country(name_for_match, EN_TO_CC)
+
+        # 5️⃣ Two-letter ISO code (context-aware, unit-safe)
         if not cc:
             iso_iter = re.finditer(r'\b([A-Z]{2})\b', original_name)
             for iso_match in iso_iter:
@@ -1588,7 +1619,11 @@ def rename_node(p, country_counter, CN_TO_CC):
                     flag = country_to_flag(cc)
                     break
 
-        # 3️⃣ Two-letter ISO code (unit-safe)
+        # 3️⃣ English country name mapping
+        if not cc:
+            cc, flag = match_country(name_for_match, EN_TO_CC)
+
+        # 4️⃣ Two-letter ISO code (unit-safe)
         if not cc:
             iso_iter = re.finditer(r'\b([A-Z]{2})\b', original_name)
             for iso_match in iso_iter:
@@ -1740,6 +1775,7 @@ def main():
     global geoip_primary_fail, name_primary_fail
     try:   
         CN_TO_CC = load_cn_to_cc()
+        EN_TO_CC = load_en_to_cc()
         sources = load_sources()
         print(f"[start] 🖥️ Loaded ({len(sources)}) subscription links from source")
 
@@ -1796,13 +1832,14 @@ def main():
         # ---------------- Renamed nodes ----------------
         renamed_nodes = []
         cn_to_cc = load_cn_to_cc()
+        en_to_cc = load_en_to_cc()
         # Per-run diagnostics only; naming and country numbering are unchanged.
         geoip_primary_fail = 0
         name_primary_fail = 0
         skipped_nodes = 0
                 
         for n in filtered_nodes:
-            res = rename_node(n, country_counter, cn_to_cc)
+            res = rename_node(n, country_counter, cn_to_cc, en_to_cc)
             if res:
                 renamed_nodes.append(res)
             else:
