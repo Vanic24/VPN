@@ -348,9 +348,55 @@ def load_cn_to_cc():
         print(f"[error] 😭 Failed to parse CN_TO_CC secret: {e}")
         return {}
 
+def load_en_to_cc():
+    secret_data = os.environ.get("EN_TO_CC", "{}")
+    try:
+        return json.loads(secret_data)
+    except Exception as e:
+        print(f"[error] 😭 Failed to parse EN_TO_CC secret: {e}")
+        return {}
+
+def match_country(name, EN_TO_CC):
+    for country, code in sorted(
+        EN_TO_CC.items(),
+        key=lambda item: len(item[0]),
+        reverse=True
+    ):
+        if not country or not code:
+            continue
+
+        pattern = rf'(?<![A-Za-z]){re.escape(country)}(?![A-Za-z])'
+
+        if re.search(pattern, name, flags=re.IGNORECASE):
+            cc = str(code).upper()
+
+            if re.fullmatch(r'[A-Z]{2}', cc):
+                return cc, country_to_flag(cc)
+
+    return None, None
+
+def match_iso_code(name, EN_TO_CC):
+    # Build a set of valid ISO codes from the country dictionary
+    valid_codes = {
+        str(code).upper()
+        for code in EN_TO_CC.values()
+        if re.fullmatch(r'[A-Z]{2}', str(code).upper())
+    }
+
+    # Only accept clearly formatted country codes
+    pattern = r'[\(\[\{]\s*([A-Z]{2})\s*[\)\]\}]|(?<![A-Za-z0-9])([A-Z]{2})(?=[-_]\s*\d|\s+\d)'
+
+    for match in re.finditer(pattern, name):
+        iso = match.group(1) or match.group(2)
+
+        if iso in valid_codes:
+            return iso, country_to_flag(iso)
+
+    return None, None
+
 def build_name(flag, cc, index, ipv6_tag=False):
     suffix = " [ipv6]" if ipv6_tag else ""
-    return f"{flag} {cc}-{index}{suffix} | 9PB"
+    return f"{flag} {cc}-{index}{suffix} | Filter"
 
 # ---------------- Load sources ----------------
 def load_sources():
@@ -367,14 +413,33 @@ def load_sources():
 # -----------------------------------------------------------
 # Helper: Safe base64 decode
 # -----------------------------------------------------------
+
 def decode_base64(data: str) -> str:
+    """Strictly decode standard or URL-safe Base64 subscription text."""
     try:
-        data = urllib.parse.unquote(data.strip())
+        data = urllib.parse.unquote(str(data).strip())
+
+        if not data or not re.fullmatch(r'[A-Za-z0-9+/=_-]+', data):
+            return ""
+
+        # Invalid Base64 length cannot be repaired with padding
+        if len(data.rstrip("=")) % 4 == 1:
+            return ""
+
+        # Add missing padding
         data += "=" * (-len(data) % 4)
 
-        return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+        # Strictly validate and decode standard or URL-safe Base64
+        decoded_bytes = base64.b64decode(
+            data,
+            altchars=b'-_',
+            validate=True
+        )
 
-    except Exception:
+        # Reject invalid UTF-8 instead of silently discarding characters
+        return decoded_bytes.decode("utf-8")
+
+    except (ValueError, UnicodeDecodeError, base64.binascii.Error):
         return ""
 
 def safe_int(value, default=0):
@@ -1110,6 +1175,7 @@ def parse_server_port(srvp: str):
     return server, int(port)
 
 # ---------------- Main SS parser ----------------
+
 def parse_ss(line, line_number=None):
     try:
         if not line or not line.startswith("ss://"):
@@ -1117,55 +1183,92 @@ def parse_ss(line, line_number=None):
 
         raw = line[5:].strip()
 
-        # -------- name --------
+        # -------- Name --------
         name = ""
         if "#" in raw:
             raw, name = raw.split("#", 1)
             name = urllib.parse.unquote(name.strip())
 
-        # -------- query --------
+        # -------- Query --------
         plugin = None
         plugin_opts = None
         query = {}
 
-        if "?" in raw:
-            core, query_raw = raw.split("?", 1)
-            query = {k: v[-1] for k, v in urllib.parse.parse_qs(query_raw, keep_blank_values=True).items()}
-        
-            if "plugin" in query:
-                plugin, plugin_opts = parse_plugin(query["plugin"])
-                query.pop("plugin", None)
-        
-        else:
-            core = raw
+        core, separator, query_raw = raw.partition("?")
+
+        if separator:
+            query = {
+                k: v[-1]
+                for k, v in urllib.parse.parse_qs(
+                    query_raw, keep_blank_values=True
+                ).items()
+            }
+
+        # -------- Non-standard semicolon plugin suffix --------
+        if ";" in core:
+            core, plugin_raw = core.split(";", 1)
+
+            # This shorthand uses obfs=ws without an explicit plugin name.
+            shorthand_plugin, shorthand_opts = parse_plugin(
+                "v2ray-plugin;" + plugin_raw
+            )
+
+            if shorthand_opts.get("obfs", "").lower() == "ws":
+                plugin = "v2ray-plugin"
+                plugin_opts = {
+                    "mode": "websocket"
+                }
+
+                if shorthand_opts.get("obfs-host"):
+                    plugin_opts["host"] = shorthand_opts["obfs-host"]
+
+                if shorthand_opts.get("obfs-path"):
+                    plugin_opts["path"] = shorthand_opts["obfs-path"]
+
+            else:
+                raise ValueError("Unsupported SS plugin shorthand")
+
+        # -------- Standard plugin query --------
+        if "plugin" in query:
+            query_plugin, query_opts = parse_plugin(query.pop("plugin"))
+
+            plugin = query_plugin
+            plugin_opts = query_opts
+
         core = core.strip()
 
-        # -------- decode --------
+        # -------- Decode --------
         if "@" in core:
-            # base64(method:password)@server:port
+            # SIP002: base64(method:password)@server:port
             b64_part, srvp = core.split("@", 1)
             decoded = decode_base64(b64_part)
-        
+
             if ":" not in decoded:
                 raise ValueError("Invalid userinfo")
+
             cipher, password = decoded.split(":", 1)
-        
+
         else:
-            # SIP002 full base64
+            # Legacy full Base64 format
             decoded = decode_base64(core)
-        
+
             if "@" not in decoded:
                 raise ValueError("Invalid SS format")
+
             userinfo, srvp = decoded.split("@", 1)
-        
+
             if ":" not in userinfo:
                 raise ValueError("Invalid userinfo")
+
             cipher, password = userinfo.split(":", 1)
 
-        # -------- server / port --------
+        # -------- Server / Port --------
         server, port = parse_server_port(srvp)
 
-        # -------- build node --------
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("Invalid server or port")
+
+        # -------- Build node --------
         node = {
             "type": "ss",
             "name": name or "SS Node",
@@ -1182,9 +1285,10 @@ def parse_ss(line, line_number=None):
         if plugin_opts:
             node["plugin-opts"] = plugin_opts
 
-        # ---------------- Dynamic Fields ----------------
+        # -------- Dynamic Fields --------
         node = merge_dynamic_fields(node, query)
         node["_key_order"] = list(node.keys())
+
         return node
 
     except Exception as e:
@@ -1474,14 +1578,16 @@ geoip_primary_fail = 0   # counts nodes where GeoIP mode failed but fallback suc
 name_primary_fail = 0    # counts nodes where name-based mode failed but fallback succeeded
 
 # ---------------- Rename node ----------------
-def rename_node(p, country_counter, CN_TO_CC):
+def rename_node(p, country_counter, CN_TO_CC, EN_TO_CC):
     global geoip_primary_fail, name_primary_fail
     """
     Assign a standardized name to the node without changing any other fields.
-    Skip nodes with forbidden emojis or empty names.
-    If USE_ONLY_GEOIP is True, assign name by GeoIP only.
-    Preserves all original fields to maintain connectivity.
+    Skip nodes containing forbidden emojis.
+    If USE_ONLY_GEOIP is True, prioritize GeoIP and use name-based fallback.
+    Otherwise, prioritize name-based detection and use GeoIP as fallback.
+    Preserve all original fields to maintain connectivity.
     """
+
 
     # Original name
     original_name = str(p.get("name", "") or "").strip()
@@ -1497,7 +1603,7 @@ def rename_node(p, country_counter, CN_TO_CC):
     FORBIDDEN_EMOJIS = {"🔒", "❌", "⚠️", "🚀", "🎁"}
 
     # Skip nodes with empty names or containing any forbidden emoji
-    if any(g in original_name for g in FORBIDDEN_EMOJIS) or not original_name:
+    if any(g in original_name for g in FORBIDDEN_EMOJIS):
         return None
 
     # ---------- Prepare ----------
@@ -1540,25 +1646,21 @@ def rename_node(p, country_counter, CN_TO_CC):
                     flag = country_to_flag(cc)
                     break
 
-        # 4️⃣ Two-letter ISO code (context-aware, unit-safe)
+        # 4️⃣ English country name mapping
         if not cc:
-            iso_iter = re.finditer(r'\b([A-Z]{2})\b', original_name)
-            for iso_match in iso_iter:
-                iso = iso_match.group(1)
-                before = original_name[:iso_match.start()]
-                # Avoid some two letters which are identical to two-letters ISO code
-                if re.search(r'\d\s*$', before):
-                    continue
-                cc = iso
-                flag = country_to_flag(cc)
-                break
+            cc, flag = match_country(name_for_match, EN_TO_CC)
 
-        # Final validation
+        # 5️⃣ Two-letter ISO code (strict validation)
+        if not cc:
+            cc, flag = match_iso_code(original_name, EN_TO_CC)
+
+        # ---------- Final validation - fallback to UN ----------
         if not cc or not flag:
-            return None    # ❌ truly unnameable → skip
+            cc = "UN"
+            flag = country_to_flag("UN")
 
-        # 📊 GeoIP fallback success count
-        if geoip_failed:
+        # 📊 Count only successful name-based fallbacks
+        if geoip_failed and cc != "UN":
             geoip_primary_fail += 1
 
         # ----------Final naming----------
@@ -1588,18 +1690,13 @@ def rename_node(p, country_counter, CN_TO_CC):
                     flag = country_to_flag(cc)
                     break
 
-        # 3️⃣ Two-letter ISO code (unit-safe)
+        # 3️⃣ English country name mapping
         if not cc:
-            iso_iter = re.finditer(r'\b([A-Z]{2})\b', original_name)
-            for iso_match in iso_iter:
-                iso = iso_match.group(1)
-                before = original_name[:iso_match.start()]
-                # Avoid some two letters which are identical to two-letters ISO code
-                if re.search(r'\d\s*$', before):
-                    continue
-                cc = iso
-                flag = country_to_flag(cc)
-                break
+            cc, flag = match_country(name_for_match, EN_TO_CC)
+
+        # 4️⃣ Two-letter ISO code (strict validation)
+        if not cc:
+            cc, flag = match_iso_code(original_name, EN_TO_CC)
 
         # ---------- GeoIP fallback ----------
         if not cc:
@@ -1611,9 +1708,10 @@ def rename_node(p, country_counter, CN_TO_CC):
                     flag = country_to_flag(cc)
                     name_primary_fail += 1
         
-        # ---------- Final validation ----------
+        # ---------- Final validation - fallback to UN ----------
         if not cc or not flag:
-            return None    # ❌ truly unnameable → skip
+            cc = "UN"
+            flag = country_to_flag("UN")
 
         # ----------Final naming----------
         with counter_lock:
@@ -1640,24 +1738,36 @@ def load_proxies(url, retries=5):
             nodes = []
             sub_type = None
 
+            
             # ---------- For Base64 (single-line subscription) decode ----------
             lines = text.splitlines()
+            encoded = text.strip()
 
-            if len(lines) == 1 and re.match(r'^[A-Za-z0-9+/=]+$', text.strip()):
-                try:
-                    decoded = base64.b64decode(text.strip() + "=" * (-len(text.strip()) % 4)).decode("utf-8", errors="ignore")
+            if len(lines) == 1 and re.fullmatch(r'[A-Za-z0-9+/=_-]+', encoded):
+                decoded = decode_base64(encoded)
+
+                if decoded:
                     decoded_lines = decoded.splitlines()
 
-                    if len(decoded_lines) > 3 and "://" in decoded:
+                    # Confirm at least one supported node URI exists
+                    valid_uri_pattern = (
+                        r'(?im)^\s*(?:vmess|vless|trojan|hysteria2?|hy2|'
+                        r'anytls|tuic|ss|ssr|socks5?|https?)://'
+                    )
+
+                    if any(
+                        re.match(valid_uri_pattern, line.strip())
+                        for line in decoded_lines
+                    ):
                         text = decoded
                         sub_type = "BASE64"
                         print("[fetch] 📥 Base64 subscription detected", flush=True)
 
                     else:
-                        print("[warn] 😭 Not valid Base64 subscription", flush=True)
+                        print("[warn] 😭 Decoded content is not a valid node subscription", flush=True)
 
-                except Exception:
-                    print("[warn] 😭 Base64 decode failed", flush=True)
+                else:
+                    print("[warn] 😭 Base64 decode failed or invalid data", flush=True)
 
             # ---------- For YAML decode ----------
             if not sub_type and ("proxies:" in text or text.startswith("proxies:")):
@@ -1669,26 +1779,36 @@ def load_proxies(url, retries=5):
                 sub_type = "V2RAY"
                 print("[fetch] 📥 V2Ray subscription detected", flush=True)
 
+            
             # ---------- Parse YAML ----------
             if sub_type == "YAML":
                 try:
                     data = yaml.safe_load(text)
-            
-                    if data and "proxies" in data:
+
+                    if isinstance(data, dict) and isinstance(data.get("proxies"), list):
                         for idx, p in enumerate(data["proxies"], start=1):
+
+                            # Skip malformed proxy entries without stopping the entire subscription
+                            if not isinstance(p, dict):
+                                print(f"[skip] ⛔ Invalid YAML proxy entry: {idx}", flush=True)
+                                continue
+
                             original_name = str(p.get("name", "") or "").strip()
-            
+
                             if not original_name:
                                 p["name"] = f"Node-{idx}"
-            
+
                             p.pop("metadata", None)
                             nodes.append(p)
                             protocol = str(p.get("type", "NODE")).upper()
                             print(f"[parse] 🔎 YAML to {protocol} node: {idx} parsed", flush=True)
-            
+
+                        if not data["proxies"]:
+                            print("[warn] 😭 YAML proxies list is empty", flush=True)
+
                     else:
                         print("[warn] 😭 YAML structure invalid or empty", flush=True)
-            
+
                 except Exception:
                     print("[warn] 😭 YAML parsing failed", flush=True)
 
@@ -1740,6 +1860,7 @@ def main():
     global geoip_primary_fail, name_primary_fail
     try:   
         CN_TO_CC = load_cn_to_cc()
+        EN_TO_CC = load_en_to_cc()
         sources = load_sources()
         print(f"[start] 🖥️ Loaded ({len(sources)}) subscription links from source")
 
@@ -1796,13 +1917,14 @@ def main():
         # ---------------- Renamed nodes ----------------
         renamed_nodes = []
         cn_to_cc = load_cn_to_cc()
+        en_to_cc = load_en_to_cc()
         # Per-run diagnostics only; naming and country numbering are unchanged.
         geoip_primary_fail = 0
         name_primary_fail = 0
         skipped_nodes = 0
                 
         for n in filtered_nodes:
-            res = rename_node(n, country_counter, cn_to_cc)
+            res = rename_node(n, country_counter, cn_to_cc, en_to_cc)
             if res:
                 renamed_nodes.append(res)
             else:
