@@ -1175,6 +1175,7 @@ def parse_server_port(srvp: str):
     return server, int(port)
 
 # ---------------- Main SS parser ----------------
+
 def parse_ss(line, line_number=None):
     try:
         if not line or not line.startswith("ss://"):
@@ -1182,55 +1183,92 @@ def parse_ss(line, line_number=None):
 
         raw = line[5:].strip()
 
-        # -------- name --------
+        # -------- Name --------
         name = ""
         if "#" in raw:
             raw, name = raw.split("#", 1)
             name = urllib.parse.unquote(name.strip())
 
-        # -------- query --------
+        # -------- Query --------
         plugin = None
         plugin_opts = None
         query = {}
 
-        if "?" in raw:
-            core, query_raw = raw.split("?", 1)
-            query = {k: v[-1] for k, v in urllib.parse.parse_qs(query_raw, keep_blank_values=True).items()}
-        
-            if "plugin" in query:
-                plugin, plugin_opts = parse_plugin(query["plugin"])
-                query.pop("plugin", None)
-        
-        else:
-            core = raw
+        core, separator, query_raw = raw.partition("?")
+
+        if separator:
+            query = {
+                k: v[-1]
+                for k, v in urllib.parse.parse_qs(
+                    query_raw, keep_blank_values=True
+                ).items()
+            }
+
+        # -------- Non-standard semicolon plugin suffix --------
+        if ";" in core:
+            core, plugin_raw = core.split(";", 1)
+
+            # This shorthand uses obfs=ws without an explicit plugin name.
+            shorthand_plugin, shorthand_opts = parse_plugin(
+                "v2ray-plugin;" + plugin_raw
+            )
+
+            if shorthand_opts.get("obfs", "").lower() == "ws":
+                plugin = "v2ray-plugin"
+                plugin_opts = {
+                    "mode": "websocket"
+                }
+
+                if shorthand_opts.get("obfs-host"):
+                    plugin_opts["host"] = shorthand_opts["obfs-host"]
+
+                if shorthand_opts.get("obfs-path"):
+                    plugin_opts["path"] = shorthand_opts["obfs-path"]
+
+            else:
+                raise ValueError("Unsupported SS plugin shorthand")
+
+        # -------- Standard plugin query --------
+        if "plugin" in query:
+            query_plugin, query_opts = parse_plugin(query.pop("plugin"))
+
+            plugin = query_plugin
+            plugin_opts = query_opts
+
         core = core.strip()
 
-        # -------- decode --------
+        # -------- Decode --------
         if "@" in core:
-            # base64(method:password)@server:port
+            # SIP002: base64(method:password)@server:port
             b64_part, srvp = core.split("@", 1)
             decoded = decode_base64(b64_part)
-        
+
             if ":" not in decoded:
                 raise ValueError("Invalid userinfo")
+
             cipher, password = decoded.split(":", 1)
-        
+
         else:
-            # SIP002 full base64
+            # Legacy full Base64 format
             decoded = decode_base64(core)
-        
+
             if "@" not in decoded:
                 raise ValueError("Invalid SS format")
+
             userinfo, srvp = decoded.split("@", 1)
-        
+
             if ":" not in userinfo:
                 raise ValueError("Invalid userinfo")
+
             cipher, password = userinfo.split(":", 1)
 
-        # -------- server / port --------
+        # -------- Server / Port --------
         server, port = parse_server_port(srvp)
 
-        # -------- build node --------
+        if not server or not (1 <= port <= 65535):
+            raise ValueError("Invalid server or port")
+
+        # -------- Build node --------
         node = {
             "type": "ss",
             "name": name or "SS Node",
@@ -1247,9 +1285,10 @@ def parse_ss(line, line_number=None):
         if plugin_opts:
             node["plugin-opts"] = plugin_opts
 
-        # ---------------- Dynamic Fields ----------------
+        # -------- Dynamic Fields --------
         node = merge_dynamic_fields(node, query)
         node["_key_order"] = list(node.keys())
+
         return node
 
     except Exception as e:
