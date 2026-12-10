@@ -64,6 +64,7 @@ jobs:
         run: python src/Mix.py
         env:
           CN_TO_CC: ${{ secrets.CN_TO_CC }}
+          EN_TO_CC: ${{ secrets.EN_TO_CC }}
           LATENCY_FILTER: ${{ inputs.use_latency_filter || 'false' }}
           LATENCY_THRESHOLD: ${{ inputs.latency_threshold || '100' }}
           DUPLICATE_FILTER: ${{ inputs.use_duplicate_filter || 'true' }}
@@ -202,4 +203,3 @@ jobs:
       
               console.log(`Deleted ${toDelete.length} artifacts.`);
             }
-            
