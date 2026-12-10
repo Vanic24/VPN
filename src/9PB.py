@@ -396,7 +396,7 @@ def match_iso_code(name, EN_TO_CC):
 
 def build_name(flag, cc, index, ipv6_tag=False):
     suffix = " [ipv6]" if ipv6_tag else ""
-    return f"{flag} {cc}-{index}{suffix} | Filter"
+    return f"{flag} {cc}-{index}{suffix} | 9PB"
 
 # ---------------- Load sources ----------------
 def load_sources():
